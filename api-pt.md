@@ -12,7 +12,7 @@ Nos exemplos abaixo, substitua:
 
 ## Autenticação
 
-Todos os endpoints exigem o token no cabeçalho `X-Auth`:
+Todos os endpoints, exceto `GET /health`, exigem o token no cabeçalho `X-Auth`:
 
 ```bash
 curl -H "X-Auth: SEU_TOKEN" \
@@ -66,13 +66,40 @@ curl -H "X-Auth: SEU_TOKEN" \
   "labels": [
     {
       "label": "Exemplo",
-      "category": "exchange",
+      "category": "cex",
+      "subcategory": "deposit",
       "source": "fonte",
       "observed_at": "2026-07-19 12:00:00",
+      "note": "",
+      "account_type": "contract",
+      "contract_pattern": ["multisig"]
+    }
+  ],
+  "riskLabels": [
+    {
+      "risk_tier": "illicit",
+      "category": "sanctions",
+      "subcategory": "ofac",
+      "label": "OFAC SDN",
+      "source": "ofac_sdn",
+      "status": "blocked",
+      "observed_at": "2026-07-19 12:00:00",
+      "account_type": "unknown",
+      "contract_pattern": []
+    }
+  ],
+  "riskAddresses": [
+    {
+      "label": "OFAC SDN",
+      "risk_category": "sanctions",
+      "source": "ofac_sdn",
+      "status": "blocked",
+      "observed_at": "2026-07-19 12:00:00",
+      "tx_hash": "",
       "note": ""
     }
   ],
-  "riskAddresses": [],
+  "exposure": [],
   "contract": {
     "protocol_name": "Protocolo",
     "contract_type": "token",
@@ -83,9 +110,13 @@ curl -H "X-Auth: SEU_TOKEN" \
 
 `label` e `contract` podem ser `null`; as listas podem estar vazias. Para endereços não EVM, `contract` é `null`.
 
+`riskLabels` é a forma canônica (taxonomia `risk_tier` / `category` / `subcategory`). `riskAddresses` permanece por compatibilidade com clientes antigos (`risk_category` plano, derivado das mesmas linhas). `exposure` lista hops derivados (`*_address_exposure`).
+
+Campos opcionais em `labels` / `riskLabels` (quando preenchidos no ClickHouse): `account_type` (`eoa` | `contract` | `precompile` | `system` | `unknown`) e `contract_pattern` (array, ex.: `multisig`, `proxy_minimal_1167`, `honeypot_pattern`). São dimensões ortogonais à categoria e alimentam o `context_modifier` em `/check` — nunca criam risco sozinhas. Multisig **nunca** é `category`.
+
 ## `GET /check`
 
-Calcula o risco de um endereço em uma escala de `0` a `10`. A rede é identificada automaticamente pelo formato do endereço.
+Calcula o risco de um endereço em uma escala de `0` a `100` (consulta, não persistido), com `band`, `decision` e `ruleset_version`. O campo `risk` (0–10) permanece por compatibilidade (`score / 10`).
 
 ### Parâmetros
 
@@ -105,31 +136,32 @@ curl -H "X-Auth: SEU_TOKEN" \
   "ok": true,
   "address": "0x1111111111111111111111111111111111111111",
   "chain": "evm",
-  "risk": 9,
+  "score": 100,
+  "band": "severe",
+  "decision": "reject",
+  "ruleset_version": "2026.09.01",
+  "evaluated_at": "2026-09-02T14:22:10Z",
+  "triggered_rules": [
+    "reject WHEN risk_tier = 'illicit' AND category = 'sanctions' AND status = 'blocked'"
+  ],
   "label": "Endereço bloqueado",
-  "reasons": [
-    {
-      "rule": "blocked",
-      "source": "fonte",
-      "label": "Endereço bloqueado",
-      "risk_category": "fraud",
-      "observed_at": "2026-07-19 12:00:00"
-    }
-  ]
+  "risk": 10,
+  "summary": {
+    "illicit": {"count": 1, "amount_usd": 0.0}
+  }
 }
 ```
 
 Interpretação da pontuação:
 
-- `10` — sanções, OFAC ou lista de risco de stablecoin;
-- `9` — endereço diretamente bloqueado por outra categoria;
-- `5` — ocorrência apenas reportada;
-- `3` — contraparte de segundo grau de um endereço bloqueado, disponível para EVM;
-- `0` — nenhum sinal de risco encontrado.
+- `75–100` (`severe`) — atribuição ilícita direta (ex.: OFAC);
+- `50–74` (`high`) — exposição material (mixer, hops);
+- `25–49` (`medium`);
+- `0–24` (`low`) — sem sinal relevante, vítimas/informativo não pontuam.
 
-O campo `reasons` só é incluído quando `risk` é maior que zero.
+`decision` segue `reject` > `hold` > `flag` > `approve`. O campo `risk` 0–10 é compatibilidade (`round(score / 10)`); use `score` / `band` / `decision` como fonte de verdade.
 
-## `GET /transfer` - Cliente Enterprise
+## `GET /transfer`
 
 Consulta uma transação por hash e retorna suas transferências. A descoberta tenta primeiro o BigQuery e, quando não há resultado ou ele está indisponível, utiliza APIs de scanner ou RPC. O ClickHouse é usado apenas para enriquecer rótulos, contratos e preços históricos.
 
@@ -178,7 +210,7 @@ curl -H "X-Auth: SEU_TOKEN" \
 
 Uma transação pode conter várias entradas em `transfers`. Para transferência da moeda nativa, `type` é `native` e `tokenAddress` é `null`. Campos de enriquecimento podem ser `null` quando não houver dados.
 
-## `GET /transferbyaddress` -  Cliente Enterprise
+## `GET /transferbyaddress`
 
 Lista transferências em que um endereço aparece como origem ou destino. O BigQuery é consultado primeiro com uma janela de busca limitada; quando não há resultado ou ele está indisponível, a API usa o scanner da rede.
 
@@ -227,8 +259,17 @@ curl -H "X-Auth: SEU_TOKEN" \
 }
 ```
 
-As fontes não são combinadas: o primeiro provedor que retorna dados é utilizado (banco de dados, log de nodes, rpc ou blockscan). Uma lista vazia é uma resposta válida quando o provedor consultado não encontra transferências.
+As fontes não são combinadas: o primeiro provedor que retorna dados é utilizado. Uma lista vazia é uma resposta válida quando o provedor consultado não encontra transferências.
 
+## `GET /health`
+
+Verifica a conectividade da API com MySQL e ClickHouse. Este é o único endpoint que não exige autenticação.
+
+### Exemplo
+
+```bash
+curl "https://api.auditkey.co/health"
+```
 
 ### Resposta saudável
 
