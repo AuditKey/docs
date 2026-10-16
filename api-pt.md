@@ -1,309 +1,210 @@
-# Documentação de uso da API AuditKey
+# AuditKey Public API — documentação
 
-## Visão geral
+Base: `https://api.auditkey.co`.
 
-A API expõe endpoints HTTP `GET` para consulta de rótulos, risco e transferências em redes blockchain.
-
-Nos exemplos abaixo, substitua:
-
-- `https://api.auditkey.co` é a URL base da API;
-- `SEU_TOKEN` pelo token de acesso;
-- endereços e hashes pelos valores que deseja consultar.
+Todas as respostas são JSON `{"ok": true|false, ...}`.
 
 ## Autenticação
 
-Todos os endpoints, exceto `GET /health`, exigem o token no cabeçalho `X-Auth`:
+Envie a chave secreta em cada pedido no header `X-Auth`. A chave é criada no painel (Configurações → Integrações) e tem de estar com `TokStatus = Active`.
 
 ```bash
-curl -H "X-Auth: SEU_TOKEN" \
-  "https://api.auditkey.co/label?address=0x1111111111111111111111111111111111111111"
+curl -H "X-Auth: $TOKEN" "https://api.auditkey.co/v1/check?address=0x…"
 ```
 
-Tokens ausentes ou inválidos retornam `401`. Um token inativo retorna `403`. Quando o limite de requisições é excedido, a API retorna `429` e informa no cabeçalho `Retry-After` quantos segundos devem ser aguardados.
+Regras:
 
-Todas as respostas são JSON.
+- Chave em ASCII imprimível, sem espaços, entre 8 e 512 caracteres.
+- Limite: 60 pedidos por minuto por chave (janela fixa de 60 s). `TokLimit` na chave substitui esse valor quando estiver definido.
+- Ao exceder, a API responde `429` com `Retry-After` (segundos).
+- O uso mensal aparece na aba Integrações.
 
-## Redes suportadas
+| HTTP | Body | Significado |
+| --- | --- | --- |
+| 401 | `{"ok": false, "error": "unauthorized"}` | Header ausente, malformado ou chave desconhecida |
+| 403 | `{"ok": false, "error": "token inactive"}` | Chave existe, mas não está Active |
+| 429 | `{"ok": false, "error": "rate limit"}` | Limite por minuto excedido |
+| 500 | `{"ok": false, "error": "internal error"}` | Falha ao resolver a chave ou erro interno |
 
-Os endpoints de transferência recebem o parâmetro `chain`. Os slugs canônicos e aliases aceitos são:
+`GET /health` não exige autenticação.
 
-- Ethereum: `eth`, `ethereum`, `ethereum mainnet`, `mainnet`
-- Polygon: `polygon`, `matic`
-- Base: `base`
-- Arbitrum: `arb`, `arbitrum`, `arbitrum one`
-- Optimism: `op`, `optimism`, `op mainnet`
-- BNB Smart Chain: `bsc`, `bnb`, `bnb smart chain`
-- Avalanche C-Chain: `avax`, `avalanche`, `avalanche c-chain`
-- Bitcoin: `bitcoin`, `btc`
-- Tron: `tron`, `trx`
-- Solana: `solana`, `sol`
+## `GET /v1/check?address={address}`
 
-A resposta sempre utiliza o slug canônico.
-
-## `GET /label`
-
-Consulta rótulos, registros de risco e informações de contrato de um endereço. A rede é identificada automaticamente pelo formato do endereço.
-
-### Parâmetros
-
-- `address` — obrigatório; endereço EVM, Bitcoin, Tron ou Solana.
-
-### Exemplo
+Label e risco de um endereço. A chain **não** vai na URL: é inferida pelo formato (EVM, Bitcoin, Tron, Solana). Um endereço EVM é o mesmo em todas as chains EVM.
 
 ```bash
-curl -H "X-Auth: SEU_TOKEN" \
-  "https://api.auditkey.co/label?address=0x1111111111111111111111111111111111111111"
+curl -H "X-Auth: $TOKEN" \
+  "https://api.auditkey.co/v1/check?address=0x1111111111111111111111111111111111111111"
 ```
 
-### Exemplo de resposta
+Resposta:
 
 ```json
 {
   "ok": true,
+  "chain": "ethereum",
   "address": "0x1111111111111111111111111111111111111111",
-  "chain": "evm",
-  "label": "Exemplo",
-  "labels": [
-    {
-      "label": "Exemplo",
-      "category": "cex",
-      "subcategory": "deposit",
-      "source": "fonte",
-      "observed_at": "2026-07-19 12:00:00",
-      "note": "",
-      "account_type": "contract",
-      "contract_pattern": ["multisig"]
-    }
-  ],
-  "riskLabels": [
-    {
-      "risk_tier": "illicit",
-      "category": "sanctions",
-      "subcategory": "ofac",
-      "label": "OFAC SDN",
-      "source": "ofac_sdn",
-      "status": "blocked",
-      "observed_at": "2026-07-19 12:00:00",
-      "account_type": "unknown",
-      "contract_pattern": []
-    }
-  ],
-  "riskAddresses": [
-    {
-      "label": "OFAC SDN",
-      "risk_category": "sanctions",
-      "source": "ofac_sdn",
-      "status": "blocked",
-      "observed_at": "2026-07-19 12:00:00",
-      "tx_hash": "",
-      "note": ""
-    }
-  ],
-  "exposure": [],
-  "contract": {
-    "protocol_name": "Protocolo",
-    "contract_type": "token",
-    "display_name": "Contrato de exemplo"
-  }
-}
-```
-
-`label` e `contract` podem ser `null`; as listas podem estar vazias. Para endereços não EVM, `contract` é `null`.
-
-`riskLabels` é a forma canônica (taxonomia `risk_tier` / `category` / `subcategory`). `riskAddresses` permanece por compatibilidade com clientes antigos (`risk_category` plano, derivado das mesmas linhas). `exposure` lista hops derivados (`*_address_exposure`).
-
-Campos opcionais em `labels` / `riskLabels` (quando preenchidos no ClickHouse): `account_type` (`eoa` | `contract` | `precompile` | `system` | `unknown`) e `contract_pattern` (array, ex.: `multisig`, `proxy_minimal_1167`, `honeypot_pattern`). São dimensões ortogonais à categoria e alimentam o `context_modifier` em `/check` — nunca criam risco sozinhas. Multisig **nunca** é `category`.
-
-## `GET /check`
-
-Calcula o risco de um endereço em uma escala de `0` a `100` (consulta, não persistido), com `band`, `decision` e `ruleset_version`. O campo `risk` (0–10) permanece por compatibilidade (`score / 10`).
-
-### Parâmetros
-
-- `address` — obrigatório; endereço EVM, Bitcoin, Tron ou Solana.
-
-### Exemplo
-
-```bash
-curl -H "X-Auth: SEU_TOKEN" \
-  "https://api.auditkey.co/check?address=0x1111111111111111111111111111111111111111"
-```
-
-### Exemplo de resposta
-
-```json
-{
-  "ok": true,
-  "address": "0x1111111111111111111111111111111111111111",
-  "chain": "evm",
+  "label": "Lazarus Group",
+  "category": "sanctions",
+  "tier": "illicit",
   "score": 100,
   "band": "severe",
   "decision": "reject",
-  "ruleset_version": "2026.09.01",
-  "evaluated_at": "2026-09-02T14:22:10Z",
-  "triggered_rules": [
-    "reject WHEN risk_tier = 'illicit' AND category = 'sanctions' AND status = 'blocked'"
-  ],
-  "label": "Endereço bloqueado",
-  "risk": 10,
-  "summary": {
-    "illicit": {"count": 1, "amount_usd": 0.0}
-  }
+  "resolver_version": "2026.09.09",
+  "ruleset_version": "2026.09.09",
+  "evaluated_at": "2026-09-09T00:00:00Z",
+  "raw_label": "LAZARUS GROUP",
+  "findings": [
+    {
+      "tier": "illicit",
+      "category": "sanctions",
+      "label": "Lazarus Group",
+      "raw_label": "LAZARUS GROUP",
+      "source": "ofac_sdn",
+      "confidence": 1.0,
+      "event_type": "sanction_listed",
+      "attrs": { "entity": "lazarus_group" }
+    }
+  ]
 }
 ```
 
-Interpretação da pontuação:
+Faixas de `score`: 0–24 `low`, 25–49 `medium`, 50–74 `high`, 75–100 `severe`. A pontuação é calculada na consulta. Labels informativos (vítima, apreensão, burn) não somam.
 
-- `75–100` (`severe`) — atribuição ilícita direta (ex.: OFAC);
-- `50–74` (`high`) — exposição material (mixer, hops);
-- `25–49` (`medium`);
-- `0–24` (`low`) — sem sinal relevante, vítimas/informativo não pontuam.
+`tier` é o eixo de risco. `category` pode manter contexto (ex. `cex`) mesmo com `tier=illicit`.
 
-`decision` segue `reject` > `hold` > `flag` > `approve`. O campo `risk` 0–10 é compatibilidade (`round(score / 10)`); use `score` / `band` / `decision` como fonte de verdade.
+Cada item de `findings` traz `tier`, `category`, `label`, `source` e `confidence`. Campos opcionais: `event_type`, `raw_label`, `observed_at`, `first_seen_at`, `attrs`, `amount_usd`, `counterparty`, `weight`. A API pública **não** devolve `id`, `active`, `status` nem `occurrences`.
 
-## `GET /transfer`
+Se a conta da chave tiver um label customizado para o endereço, `label` e `raw_label` passam a ser esse texto. `score`, `decision` e `findings` não mudam.
 
-Consulta uma transação por hash e retorna suas transferências. A descoberta tenta primeiro o BigQuery e, quando não há resultado ou ele está indisponível, utiliza APIs de scanner ou RPC. O ClickHouse é usado apenas para enriquecer rótulos, contratos e preços históricos.
+`400` com `invalid address` quando o endereço não é EVM, Bitcoin, Tron nem Solana.
 
-### Parâmetros
+## `GET /v1/transfer?chain={chain}&hash={hash}`
 
-- `chain` — obrigatório; slug ou alias de uma rede suportada;
-- `hash` — obrigatório; hash da transação.
+Consulta uma transação pelo hash e devolve as **transferências** dentro dela (movimento nativo e logs de token). Não devolve a transação bruta: sem gas, nonce, input nem receipt.
 
-Hashes EVM podem ser enviados com ou sem o prefixo `0x`. Hashes de Bitcoin e Tron também aceitam o prefixo `0x`. Assinaturas Solana devem estar em Base58.
-
-### Exemplo
+Alias de compatibilidade: `GET /transfer` com os mesmos parâmetros.
 
 ```bash
-curl -H "X-Auth: SEU_TOKEN" \
-  "https://api.auditkey.co/transfer?chain=eth&hash=0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+curl -H "X-Auth: $TOKEN" \
+  "https://api.auditkey.co/v1/transfer?chain=eth&hash=0xabc…64hex"
 ```
 
-### Exemplo de resposta
+`chain` aceita o slug ou um alias:
+
+| Slug | Aliases |
+| --- | --- |
+| `eth` | ethereum, mainnet |
+| `polygon` | matic |
+| `base` | |
+| `arb` | arbitrum |
+| `op` | optimism |
+| `bsc` | bnb |
+| `avax` | avalanche |
+| `bitcoin` | btc |
+| `tron` | trx |
+| `solana` | sol |
+
+Hash: EVM `0x` + 64 hex (o `0x` é opcional na entrada); Bitcoin e Tron 64 hex; Solana assinatura base58.
+
+Resposta:
 
 ```json
 {
   "ok": true,
-  "transactionHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "blockTimestamp": "2026-07-19 12:00:00",
+  "transactionHash": "0xabc…",
+  "blockTimestamp": "2024-01-01 00:00:00",
   "chain": "eth",
+  "source": "etherscan",
   "transfers": [
     {
-      "fromAddress": "0x1111111111111111111111111111111111111111",
-      "fromLabel": "Carteira A",
+      "fromAddress": "0x…",
+      "fromLabel": null,
       "fromIsContract": false,
-      "toAddress": "0x2222222222222222222222222222222222222222",
-      "toLabel": "Carteira B",
-      "toIsContract": false,
+      "toAddress": "0x…",
+      "toLabel": "Uniswap V3 Pool",
+      "toIsContract": true,
       "tokenName": "USD Coin",
       "tokenSymbol": "USDC",
-      "tokenAddress": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      "tokenAddress": "0x…",
       "type": "token",
-      "unitValue": "10",
-      "historicalUSD": 10.0,
-      "index": 0
+      "unitValue": "198.44",
+      "historicalUSD": 198.44,
+      "index": 12
     }
-  ],
-  "source": "bigquery"
+  ]
 }
 ```
 
-Uma transação pode conter várias entradas em `transfers`. Para transferência da moeda nativa, `type` é `native` e `tokenAddress` é `null`. Campos de enriquecimento podem ser `null` quando não houver dados.
+`type` é `native` (moeda da chain; `tokenAddress` fica `null`) ou `token`. `index` é o log index; a perna nativa usa `-1`. Se a transação não move valor, a resposta traz uma perna nativa com valor zero para preservar remetente e destinatário. `fromLabel` / `toLabel` usam o label da conta quando existir.
 
-## `GET /transferbyaddress`
+| HTTP | `error` | Significado |
+| --- | --- | --- |
+| 400 | `invalid chain or transaction hash` | Chain ou hash inválidos |
+| 404 | `transaction not found` | Hash não encontrado na fonte |
+| 502 | `upstream provider error` | Explorador ou RPC falhou |
+| 503 | `data source unavailable` | Nenhuma fonte configurada |
 
-Lista transferências em que um endereço aparece como origem ou destino. O BigQuery é consultado primeiro com uma janela de busca limitada; quando não há resultado ou ele está indisponível, a API usa o scanner da rede.
+## `GET /v1/transferbyaddress?chain={chain}&address={address}&limit={n}`
 
-### Parâmetros
+Histórico de transferências de um endereço na chain pedida. Cada item inclui o hash e o horário da transação de origem.
 
-- `chain` — obrigatório; slug ou alias de uma rede suportada;
-- `address` — obrigatório; deve ser válido para a rede informada;
-- `limit` — opcional; número máximo de transferências, de `1` a `1000`. O padrão é `50`.
-
-### Exemplo
+Alias de compatibilidade: `GET /transferbyaddress` com os mesmos parâmetros.
 
 ```bash
-curl -H "X-Auth: SEU_TOKEN" \
-  "https://api.auditkey.co/transferbyaddress?chain=eth&address=0x1111111111111111111111111111111111111111&limit=50"
+curl -H "X-Auth: $TOKEN" \
+  "https://api.auditkey.co/v1/transferbyaddress?chain=polygon&address=0x742d35Cc6634C0532925a3b844Bc9e7595f0bEb&limit=50"
 ```
 
-### Exemplo de resposta
+`chain` usa a mesma tabela de slugs e aliases de `/v1/transfer`. O endereço tem de pertencer à família dessa chain (EVM com `eth`/`polygon`/…, Bitcoin, Tron ou Solana).
+
+`limit` é opcional. Predefinição `50`. Mínimo `1`, máximo `1000`. Valor inválido responde `400` com `invalid limit`.
+
+Resposta:
 
 ```json
 {
   "ok": true,
-  "chain": "eth",
-  "address": "0x1111111111111111111111111111111111111111",
+  "chain": "polygon",
+  "address": "0x742d35cc6634c0532925a3b844bc9e7595f0beb",
   "limit": 50,
+  "source": "etherscan",
   "transfers": [
     {
-      "transactionHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "blockTimestamp": "2026-07-19 12:00:00",
-      "chain": "eth",
-      "fromAddress": "0x1111111111111111111111111111111111111111",
-      "fromLabel": "Carteira A",
+      "transactionHash": "0xabc…",
+      "blockTimestamp": "2024-01-01 00:00:00",
+      "chain": "polygon",
+      "fromAddress": "0x…",
+      "fromLabel": null,
       "fromIsContract": false,
-      "toAddress": "0x2222222222222222222222222222222222222222",
+      "toAddress": "0x…",
       "toLabel": null,
       "toIsContract": false,
-      "tokenName": "Ether",
-      "tokenSymbol": "ETH",
-      "tokenAddress": null,
-      "type": "native",
-      "unitValue": "0.5",
-      "historicalUSD": 1750.0,
-      "index": -1
+      "tokenName": "BRZ",
+      "tokenSymbol": "BRZ",
+      "tokenAddress": "0x…",
+      "type": "token",
+      "unitValue": "198.44",
+      "historicalUSD": 198.44,
+      "index": 3
     }
-  ],
-  "source": "bigquery"
+  ]
 }
 ```
 
-As fontes não são combinadas: o primeiro provedor que retorna dados é utilizado. Uma lista vazia é uma resposta válida quando o provedor consultado não encontra transferências.
+Os campos de cada transferência são os mesmos de `/v1/transfer`, mais `transactionHash`, `blockTimestamp` e `chain` em cada linha.
 
-## `GET /health`
+| HTTP | `error` | Significado |
+| --- | --- | --- |
+| 400 | `invalid chain or address` | Chain desconhecida ou endereço incompatível com a chain |
+| 400 | `invalid limit` | `limit` fora de 1–1000 |
+| 502 | `upstream provider error` | Explorador ou RPC falhou |
+| 503 | `data source unavailable` | Nenhuma fonte configurada |
 
-Verifica a conectividade da API com MySQL e ClickHouse. Este é o único endpoint que não exige autenticação.
+## `POST /v1/classify` / `POST /v1/classify/batch`
 
-### Exemplo
+Classificação on-demand de contratos EVM.
 
-```bash
-curl "https://api.auditkey.co/health"
-```
+## Spec
 
-### Resposta saudável
-
-```json
-{
-  "ok": true,
-  "mysql": true,
-  "clickhouse": true
-}
-```
-
-Retorna `503` se uma das dependências não estiver disponível.
-
-## Erros
-
-Os erros seguem o formato:
-
-```json
-{
-  "ok": false,
-  "error": "mensagem do erro"
-}
-```
-
-Principais códigos HTTP:
-
-- `400` — parâmetros inválidos;
-- `401` — token ausente ou inválido;
-- `403` — token inativo;
-- `404` — rota ou transação não encontrada;
-- `405` — método HTTP não permitido;
-- `414` — URL longa demais;
-- `429` — limite de requisições excedido;
-- `500` — erro interno;
-- `502` — erro em um provedor externo;
-- `503` — fonte de dados ou dependência indisponível.
-
+Fonte de verdade do label/risk: [`specs/api/v1.md`](../specs/api/v1.md).
